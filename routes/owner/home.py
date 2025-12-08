@@ -18,7 +18,9 @@ from models import (
     Loan,
     Customer,
     DueReminder,Finance,AutoConsultingDoc,
-    ConsultingVehicle
+    ConsultingVehicle,
+    ClosedLoan,
+    Direction,
 )
 
 router = APIRouter(prefix="/home", tags=["Home"])
@@ -88,6 +90,98 @@ def _pct_change(curr: float, prev: float):
     return round(pct, 1)
 
 
+def _calculate_dashboard_from_ledger(db: Session, finance_id: int, start_date: date, end_date: date) -> Dict[str, float]:
+    """
+    Calculate dashboard metrics directly from ledger_txn table (FINANCE MODE ONLY).
+
+    Metrics calculated from ledger:
+    - interest, penalty, dc, expense: SUM from ledger by source
+    - due: SUM of principal + interest from ledger
+    - profit: interest + dc + penalty - expense
+    - total_loan: SUM of loan disbursements
+    - new_loan: COUNT of new loans (source='loan')
+
+    Metrics from other tables:
+    - closed_loan: COUNT from closed_loans table
+    """
+
+    base_where = [
+        LedgerTxn.finance_id == finance_id,
+        LedgerTxn.txn_date.between(start_date, end_date)
+    ]
+
+    # Interest - consider direction (IN = positive, OUT = negative for deposit interest paid)
+    interest_amount_case = case(
+        (LedgerTxn.direction == Direction.IN, LedgerTxn.amount),
+        (LedgerTxn.direction == Direction.OUT, -LedgerTxn.amount),
+        else_=LedgerTxn.amount
+    )
+    interest = db.execute(
+        select(func.coalesce(func.sum(interest_amount_case), 0))
+        .where(*base_where, LedgerTxn.source.ilike("%interest%"))
+    ).scalar() or 0
+
+    # Penalty
+    penalty = db.execute(
+        select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+        .where(*base_where, LedgerTxn.source.ilike("%penalty%"))
+    ).scalar() or 0
+
+    # DC
+    dc = db.execute(
+        select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+        .where(*base_where, LedgerTxn.source == "dc")
+    ).scalar() or 0
+
+    # Expense
+    expense = db.execute(
+        select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+        .where(*base_where, LedgerTxn.source == "expense")
+    ).scalar() or 0
+
+    # Total Loan (disbursements)
+    total_loan = db.execute(
+        select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+        .where(*base_where, LedgerTxn.source == "loan")
+    ).scalar() or 0
+
+    # New Loans count (count distinct txn_groups with source='loan')
+    new_loan = db.execute(
+        select(func.count(func.distinct(LedgerTxn.txn_group)))
+        .where(*base_where, LedgerTxn.source == "loan")
+    ).scalar() or 0
+
+    # Closed Loans count - from closed_loans table
+    closed_loan = db.execute(
+        select(func.count(ClosedLoan.id))
+        .where(
+            ClosedLoan.finance_id == finance_id,
+            ClosedLoan.closed_date.between(start_date, end_date)
+        )
+    ).scalar() or 0
+
+    # Due (principal + interest from ledger)
+    due = db.execute(
+        select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+        .where(*base_where, LedgerTxn.source.in_(["principal", "interest"]))
+    ).scalar() or 0
+
+    # Calculated fields
+    profit = float(interest) + float(dc) + float(penalty) - float(expense)
+
+    return {
+        "interest": float(interest),
+        "penalty": float(penalty),
+        "due": float(due),
+        "expenditure": float(expense),
+        "dc": float(dc),
+        "profit": profit,
+        "total_loan": float(total_loan),
+        "closed_loan": float(closed_loan),
+        "new_loan": float(new_loan),
+    }
+
+
 
 VALID_TYPES = {
             "loan_client": "Loan_client_dp",
@@ -112,36 +206,15 @@ async def home_page(
         today = date.today()
         curr_start, curr_end, prev_start, prev_end = _mtd_window(today)
 
-        base_query = db.query(
-            func.coalesce(func.sum(RollupDaily.principal), 0).label("principal"),
-            func.coalesce(func.sum(RollupDaily.interest), 0).label("interest"),
-            func.coalesce(func.sum(RollupDaily.penalty), 0).label("penalty"),
-            func.coalesce(func.sum(RollupDaily.due), 0).label("due"),
-            func.coalesce(func.sum(RollupDaily.expense), 0).label("expenditure"),
-            func.coalesce(func.sum(RollupDaily.dc), 0).label("dc"),
-            func.coalesce(func.sum(RollupDaily.profit), 0).label("profit"),
-            func.coalesce(func.sum(RollupDaily.loans), 0).label("total_loan"),
-            func.coalesce(func.sum(RollupDaily.closed_cust), 0).label("closed_loan"),
-            func.coalesce(func.sum(RollupDaily.new_cust), 0).label("new_loan"),
-            func.coalesce(func.sum(RollupDaily.vehicle_bought), 0).label("vehicle_bought"),
-            func.coalesce(func.sum(RollupDaily.vehicle_sold), 0).label("vehicle_sold"),
-        ).filter(RollupDaily.finance_id == finance_id)
-
+        # Calculate dashboard metrics directly from ledger_txn (single source of truth)
         # Current month-to-date
-        roll_curr = base_query.filter(
-            RollupDaily.roll_date.between(curr_start, curr_end)
-        ).one()
-        dashboard = _as_float_dict(roll_curr)
+        dashboard = _calculate_dashboard_from_ledger(db, finance_id, curr_start, curr_end)
 
         # Previous month-to-date (same day cutoff)
-        roll_prev = base_query.filter(
-            RollupDaily.roll_date.between(prev_start, prev_end)
-        ).one()
-        dashboard_prev = _as_float_dict(roll_prev)
+        dashboard_prev = _calculate_dashboard_from_ledger(db, finance_id, prev_start, prev_end)
 
-        # Build comparison block for each field
+        # Build comparison block for each field (Finance mode only - no vehicle fields)
         fields = [
-            "principal",
             "interest",
             "penalty",
             "due",
@@ -151,8 +224,6 @@ async def home_page(
             "total_loan",
             "closed_loan",
             "new_loan",
-            "vehicle_bought",
-            "vehicle_sold",
         ]
         mtd_comparison = {
             "periods": {

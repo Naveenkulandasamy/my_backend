@@ -29,4 +29,5 @@ urllib3
 click==8.1.7
 typing_extensions==4.12.2
 httpcore==1.0.7
-requests==2.31.0python-dotenv
+requests==2.31.0
+python-dotenv

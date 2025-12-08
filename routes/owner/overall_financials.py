@@ -4,14 +4,14 @@ from zoneinfo import ZoneInfo
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, Query,HTTPException
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, case, extract, select
 from database import get_db
 from models import RollupMonthly  # your model
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from calendar import monthrange
 from database import get_db
-from models import RollupMonthly, RollupDaily
+from models import RollupMonthly, RollupDaily, LedgerTxn, Direction
 
 router = APIRouter(prefix="/financials", tags=["Charts"])
 
@@ -19,19 +19,24 @@ router = APIRouter(prefix="/financials", tags=["Charts"])
 def get_monthly_rollup(
     finance_id: int = Query(...),
     year: Optional[int] = Query(None, description="Defaults to current running year"),
-    
+
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """
+    Get monthly breakdown for a year - calculated directly from ledger_txn.
+    Uses same calculation logic as trends page for consistency.
+    """
 
     tz: str = "Asia/Kolkata"
+
+    # Get available years from ledger_txn
     year_rows = (
-        db.query(RollupMonthly.year)
-        .filter(RollupMonthly.finance_id == finance_id)
-        .distinct()
-        .order_by(RollupMonthly.year.desc())
+        db.query(func.distinct(extract('year', LedgerTxn.txn_date)))
+        .filter(LedgerTxn.finance_id == finance_id)
+        .order_by(extract('year', LedgerTxn.txn_date).desc())
         .all()
     )
-    available_years: List[int] = [y for (y,) in year_rows]
+    available_years: List[int] = [int(y[0]) for y in year_rows if y[0]]
 
     # pick year
     if year is None:
@@ -40,65 +45,92 @@ def get_monthly_rollup(
         except Exception:
             year = datetime.now(timezone.utc).year
 
-    # fetch months for selected year
-    rows: List[RollupMonthly] = (
-        db.query(RollupMonthly)
-        .filter(RollupMonthly.finance_id == finance_id, RollupMonthly.year == year)
-        .order_by(RollupMonthly.month.asc())
-        .all()
+    # Interest CASE - same as trends: IN = positive, OUT = negative (for deposit interest paid)
+    interest_amount_case = case(
+        (LedgerTxn.direction == Direction.IN, LedgerTxn.amount),
+        (LedgerTxn.direction == Direction.OUT, -LedgerTxn.amount),
+        else_=LedgerTxn.amount
     )
 
+    # Calculate month-wise data from ledger_txn
     months: List[Dict[str, int]] = []
     totals = {
         "profit": 0, "interest": 0, "dc": 0, "penalty": 0,
-        "loans": 0, "vehicle_sold": 0,"expense":0
+        "loans": 0, "expense": 0
     }
 
-    for r in rows:
+    for month_num in range(1, 13):
+        start_date = date(year, month_num, 1)
+        end_date = date(year, month_num, monthrange(year, month_num)[1])
+
+        base_where = [
+            LedgerTxn.finance_id == finance_id,
+            LedgerTxn.txn_date.between(start_date, end_date)
+        ]
+
+        # Interest - consider direction (IN = positive, OUT = negative for deposit interest paid)
+        interest = db.execute(
+            select(func.coalesce(func.sum(interest_amount_case), 0))
+            .where(*base_where, LedgerTxn.source.ilike("%interest%"))
+        ).scalar() or 0
+
+        # DC
+        dc = db.execute(
+            select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+            .where(*base_where, LedgerTxn.source == "dc")
+        ).scalar() or 0
+
+        # Penalty
+        penalty = db.execute(
+            select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+            .where(*base_where, LedgerTxn.source.ilike("%penalty%"))
+        ).scalar() or 0
+
+        # Expense
+        expense = db.execute(
+            select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+            .where(*base_where, LedgerTxn.source == "expense")
+        ).scalar() or 0
+
+        # Loans (disbursements)
+        loans = db.execute(
+            select(func.coalesce(func.sum(LedgerTxn.amount), 0))
+            .where(*base_where, LedgerTxn.source == "loan")
+        ).scalar() or 0
+
+        # Profit = interest + dc + penalty - expense (same formula as trends)
+        profit = int(interest) + int(dc) + int(penalty) - int(expense)
+
         item = {
-            "month": r.month,
-            "profit": r.profit or 0,
-            "interest": r.interest or 0,
-            "dc": r.dc or 0,
-            "penalty": r.penalty or 0,
-            "loans": r.loans or 0,
-            "vehicle_sold": r.vehicle_sold or 0,
-            "expense":r.expense or 0
+            "month": month_num,
+            "profit": int(profit),
+            "interest": int(interest),
+            "dc": int(dc),
+            "penalty": int(penalty),
+            "loans": int(loans),
+            "expense": int(expense)
         }
         months.append(item)
+
+        # Add to totals
         for k in totals:
             totals[k] += item[k]
 
-    # SQL aggregated year totals (fast & exact)
-    agg = (
-        db.query(
-            func.coalesce(func.sum(RollupMonthly.profit), 0).label("profit"),
-            func.coalesce(func.sum(RollupMonthly.interest), 0).label("interest"),
-            func.coalesce(func.sum(RollupMonthly.dc), 0).label("dc"),
-            func.coalesce(func.sum(RollupMonthly.penalty), 0).label("penalty"),
-            func.coalesce(func.sum(RollupMonthly.loans), 0).label("loans"),
-            func.coalesce(func.sum(RollupMonthly.expense), 0).label("expense"),
-            func.coalesce(func.sum(RollupMonthly.vehicle_sold), 0).label("vehicle_sold"),
-        )
-        .filter(RollupMonthly.finance_id == finance_id, RollupMonthly.year == year)
-        .one()
-    )
-
+    # Year totals (same as sum of months)
     year_totals = {
-        "total_profit": int(agg.profit or 0),
-        "total_interest": int(agg.interest or 0),
-        "total_dc": int(agg.dc or 0),
-        "total_penalty": int(agg.penalty or 0),
-        "total_loans": int(agg.loans or 0),
-        "total_expense": int(agg.expense or 0),
-        "total_vehicle_sold": int(agg.vehicle_sold or 0),
+        "total_profit": totals["profit"],
+        "total_interest": totals["interest"],
+        "total_dc": totals["dc"],
+        "total_penalty": totals["penalty"],
+        "total_loans": totals["loans"],
+        "total_expense": totals["expense"],
     }
 
     return {
         "status": 200,
         "data": {
             "finance_id": finance_id,
-            "available_years": available_years,  
+            "available_years": available_years,
             "months": months,
             "totals": totals,          # sum of months returned
             "year_totals": year_totals # full-year cards

@@ -468,13 +468,7 @@ def preview_loan_closure(payload: PreviewClosurePayload, db: Session = Depends(g
 
 @router.post("/close_loan_closure", response_model=CloseClosureResponse)
 def close_loan_closure(payload: CloseClosurePayload, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """
-    Rollup behavior aligned with your standard:
-      • Row-local update ONLY on the closure date.
-      • Mirror the net delta (AIH/office/owner) to the latest row ONLY if closure date != latest date.
-      • _ensure_rollup carries forward only for today; non-today rows start at 0.
-      • Ledger rows store per-row (principal/interest/penalty) splits, not grand totals.
-    """
+  
     try:
         loan = db.get(Loan, payload.loan_id)
         print("finance id",payload.finance_id)
@@ -537,6 +531,19 @@ def close_loan_closure(payload: CloseClosurePayload, background_tasks: Backgroun
 
         # Check if loan is being closed to increment closed_cust in rollup
         is_closing_loan = (payload.new_status == LoanStatus.closed)
+
+        # If loan is being closed, create a ClosedLoan record with the paid_date
+        if is_closing_loan:
+            # Check if a ClosedLoan record already exists for this loan
+            existing_closed = db.query(ClosedLoan).filter(ClosedLoan.loan_id == payload.loan_id).first()
+            if not existing_closed:
+                closed_loan_record = ClosedLoan(
+                    loan_id=payload.loan_id,
+                    finance_id=payload.finance_id,
+                    customer_id=loan.customer_id,
+                    closed_date=payload.paid_date
+                )
+                db.add(closed_loan_record)
 
         # Combined day totals for rollup
         tot_p  = sum(r.principal for r in rows_out)

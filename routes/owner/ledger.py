@@ -5,7 +5,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import and_, or_, desc, select, func
+from sqlalchemy import and_, or_, desc, select, func, case, literal
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -16,9 +16,9 @@ from models import (
     Loan,
     ConsultingVehicle as CV,
     Finance,
+    Direction,
+    Collector,
 )
-
-from services.amount_in_hand_service import get_current_balance
 
 router = APIRouter(prefix="/ledger", tags=["Ledger"])
 logger = logging.getLogger("routes.owner.ledger")
@@ -50,6 +50,64 @@ def today_or_latest_rollup(db: Session, fid: int) -> Tuple[int, int, int]:
         ).first()
     )
     return _clean(row) if row else (0, 0, 0)
+
+
+# ───────────────────────── amount in hand from ledger ─────────────────────────
+def calculate_amount_in_hand_from_ledger(db: Session, finance_id: int) -> Tuple[int, int, int]:
+    """
+    Calculate amount in hand directly from ledger_txn table.
+    Uses direction (IN/OUT) and collector (office/owner/both) to compute totals.
+
+    Logic:
+    - direction = IN  → money coming in  → ADD
+    - direction = OUT → money going out  → SUBTRACT
+
+    - collector = office → affects office_total only
+    - collector = owner  → affects owner_total only
+    - collector = both   → use office_amount/owner_amount fields
+    - source = manual_adjustment → use signed office_amount/owner_amount directly (can be negative)
+
+    Returns: (amount_in_hand, office_total, owner_total)
+    """
+
+    # Single query with CASE statements for efficient calculation
+    # Manual adjustments store SIGNED deltas directly - use them as-is
+    office_case = case(
+        # Manual adjustments: use signed values directly (no direction transformation)
+        (LT.source == "manual_adjustment", func.coalesce(LT.office_amount, 0)),
+        # Regular transactions with collector
+        (and_(LT.direction == Direction.IN, LT.collector == Collector.office), LT.amount),
+        (and_(LT.direction == Direction.OUT, LT.collector == Collector.office), -LT.amount),
+        (and_(LT.direction == Direction.IN, LT.collector == Collector.both), LT.office_amount),
+        (and_(LT.direction == Direction.OUT, LT.collector == Collector.both), -LT.office_amount),
+        else_=literal(0)
+    )
+
+    owner_case = case(
+        # Manual adjustments: use signed values directly (no direction transformation)
+        (LT.source == "manual_adjustment", func.coalesce(LT.owner_amount, 0)),
+        # Regular transactions with collector
+        (and_(LT.direction == Direction.IN, LT.collector == Collector.owner), LT.amount),
+        (and_(LT.direction == Direction.OUT, LT.collector == Collector.owner), -LT.amount),
+        (and_(LT.direction == Direction.IN, LT.collector == Collector.both), LT.owner_amount),
+        (and_(LT.direction == Direction.OUT, LT.collector == Collector.both), -LT.owner_amount),
+        else_=literal(0)
+    )
+
+    result = db.execute(
+        select(
+            func.coalesce(func.sum(office_case), 0).label('office_total'),
+            func.coalesce(func.sum(owner_case), 0).label('owner_total'),
+        )
+        .where(LT.finance_id == finance_id)
+    ).first()
+
+    office_total = int(result.office_total or 0) if result else 0
+    owner_total = int(result.owner_total or 0) if result else 0
+    amount_in_hand = office_total + owner_total
+
+    return (amount_in_hand, office_total, owner_total)
+
 
 # ───────────────────────── pydantic DTOs ─────────────────────────
 class Row(BaseModel):
@@ -275,7 +333,6 @@ async def get_ledger(
     page_size: int = Query(20, le=100),
     db: Session = Depends(get_db),
 ):
-    #amount_in_hand, office_amt, owner_amt = today_or_latest_rollup(db, finance_id)
     finance = db.query(Finance).filter(Finance.finance_id == finance_id).first()
     finance_name = finance.name if finance and finance.name else "Unknown"
     logger.info(
@@ -284,7 +341,8 @@ async def get_ledger(
         finance_name
     )
 
-    amount_in_hand, office_amt, owner_amt = get_current_balance(finance_id, db)
+    # Calculate amount in hand directly from ledger_txn using direction + collector
+    amount_in_hand, office_amt, owner_amt = calculate_amount_in_hand_from_ledger(db, finance_id)
     
     # Decode cursor
     cursor_date, cursor_id = _decode_cursor(cursor)
@@ -299,7 +357,7 @@ async def get_ledger(
             func.coalesce(Loan.dc, 0).label("dc"),
         )
         .outerjoin(Customer, Customer.customer_id == LT.customer_id)
-        .outerjoin(Loan, and_(Loan.customer_id == LT.customer_id, Loan.status == 'active'))
+        .outerjoin(Loan, Loan.customer_id == LT.customer_id)
         .where(LT.finance_id == finance_id)
     )
 
@@ -522,7 +580,7 @@ async def get_ledger(
             complete_dues_query = (
                 select(LT, Customer.full_name, Customer.hp_id, Loan.loan_id, func.coalesce(Loan.dc, 0).label("dc"))
                 .outerjoin(Customer, Customer.customer_id == LT.customer_id)
-                .outerjoin(Loan, and_(Loan.customer_id == LT.customer_id, Loan.status == 'active'))
+                .outerjoin(Loan, Loan.customer_id == LT.customer_id)
                 .where(
                     LT.finance_id == finance_id,
                     LT.txn_group == lt.txn_group,

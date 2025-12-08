@@ -10,7 +10,7 @@ from sqlalchemy import func, case, and_
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from database import get_db
-from models import Loan, LoanSchedule, ScheduleStatus, ReHpTracking, Customer, DueReminder, LedgerTxn, RollupDaily, CustomerPhone, Vehicle
+from models import Loan, LoanSchedule, ScheduleStatus, ReHpTracking, Customer, DueReminder, LedgerTxn, RollupDaily, CustomerPhone, Vehicle, ClosedLoan, FinanceAggregate, Collector
 from routes.owner.overall_financials import full_recompute_all_months
 from services.amount_in_hand_service import AmountInHandService
 
@@ -1102,13 +1102,31 @@ async def delete_loan(
 
         finance_id = int(loan.customer.finance_id)
         customer_id = loan.customer.customer_id
+        hp_id = loan.customer.hp_id
 
-        # Step 1: Delete all paid dues and reverse their amount in hand effects
+        # Get current amount in hand BEFORE any changes (from FinanceAggregate - the real-time balance)
+        current_agg = db.query(FinanceAggregate).filter(FinanceAggregate.finance_id == finance_id).first()
+        initial_office = int(current_agg.office_total) if current_agg else 0
+        initial_owner = int(current_agg.owner_total) if current_agg else 0
+        initial_total = int(current_agg.amount_in_hand) if current_agg else 0
+
+        print(f"\n{'='*60}")
+        print(f"DELETE LOAN DEBUG - HP ID: {hp_id}, Loan ID: {payload.loan_id}")
+        print(f"{'='*60}")
+        print(f"INITIAL Amount In Hand: Office={initial_office}, Owner={initial_owner}, Total={initial_total}")
+        print(f"{'='*60}")
+
+        # Track cumulative changes
+        cumulative_office_delta = 0
+        cumulative_owner_delta = 0
+
+        # Step 1: Delete all paid/partial/overdue dues and reverse their amount in hand effects
+        # Include paid, partial, and overdue statuses to catch all payments
         paid_schedules = (
             db.query(LoanSchedule)
             .filter(
                 LoanSchedule.loan_id == payload.loan_id,
-                LoanSchedule.status == ScheduleStatus.paid
+                LoanSchedule.status.in_([ScheduleStatus.paid, ScheduleStatus.partial, ScheduleStatus.overdue])
             )
             .all()
         )
@@ -1127,7 +1145,7 @@ async def delete_loan(
             )
 
             if schedule_ledger_rows:
-                # Summarize the payment amounts and splits from ledger
+                # Summarize the payment amounts from ledger
                 total_principal = sum(int(row.amount) for row in schedule_ledger_rows if row.source == "principal")
                 total_interest = sum(int(row.amount) for row in schedule_ledger_rows if row.source == "interest")
                 total_penalty = sum(int(row.amount) for row in schedule_ledger_rows if row.source == "penalty")
@@ -1138,46 +1156,53 @@ async def delete_loan(
 
                 # PRESERVE: Reverse rollup business logic for payment tracking
                 payment_rollup = _ensure_rollup(db, finance_id, payment_date, carry_forward=(payment_date == date.today()))
+                payment_rollup.principal -= total_principal
+                payment_rollup.interest -= total_interest
+                payment_rollup.penalty -= total_penalty
+                payment_rollup.profit -= (total_interest + total_penalty)
+                payment_rollup.due -= (total_principal + total_interest)
 
-                # Reverse the rollup business tracking that was added during payment
-                payment_rollup.principal -= total_principal      # Reverse principal payment tracking
-                payment_rollup.interest -= total_interest        # Reverse interest payment tracking
-                payment_rollup.penalty -= total_penalty          # Reverse penalty payment tracking
-                payment_rollup.profit -= (total_interest + total_penalty)  # Reverse profit from interest + penalty
-                payment_rollup.due -= (total_principal + total_interest)   # Reverse due payment tracking
+                print(f"Rollup reversals: P={-total_principal}, I={-total_interest}, Pen={-total_penalty}")
 
-                print(f"Rollup reversals for payment deletion: principal={-total_principal}, interest={-total_interest}, penalty={-total_penalty}, profit={-(total_interest + total_penalty)}, due={-(total_principal + total_interest)}")
+                # Calculate office/owner split based on COLLECTOR field for each row
+                # Use row.amount + row.collector (ignore office_amount/owner_amount - they have bad data)
+                reverse_office_delta = 0
+                reverse_owner_delta = 0
 
-                # Calculate office/owner split from ledger data
-                office_amount = sum(int(row.office_amount or 0) for row in schedule_ledger_rows)
-                owner_amount = sum(int(row.owner_amount or 0) for row in schedule_ledger_rows)
-
-                # CHANGED: Reverse amount_in_hand impact using AmountInHandService (not rollup)
-                # When payment was made: money came IN (+), so reverse = money goes OUT (-)
-                reverse_office_delta = -office_amount
-                reverse_owner_delta = -owner_amount
+                for row in schedule_ledger_rows:
+                    row_amount = int(row.amount or 0)
+                    if row.collector == Collector.office:
+                        reverse_office_delta -= row_amount  # Payment IN to office, reverse = subtract
+                    elif row.collector == Collector.owner:
+                        reverse_owner_delta -= row_amount   # Payment IN to owner, reverse = subtract
+                    else:  # "both" - use explicit amounts as fallback
+                        reverse_office_delta -= int(row.office_amount or 0)
+                        reverse_owner_delta -= int(row.owner_amount or 0)
 
                 print(f"Reversing payment for schedule {schedule.schedule_id}:")
-                print(f"  Payment breakdown: P={total_principal}, I={total_interest}, Pen={total_penalty}, Total={total_payment}")
-                print(f"  Original split: office={office_amount}, owner={owner_amount}")
-                print(f"  Reversal deltas: office={reverse_office_delta}, owner={reverse_owner_delta}")
+                print(f"  Payment: P={total_principal}, I={total_interest}, Pen={total_penalty}, Total={total_payment}")
+                print(f"  Reversal (COLLECTOR-BASED): office={reverse_office_delta}, owner={reverse_owner_delta}")
 
-                # Verify conservation (reversal total should equal negative of payment total)
+                # Verify conservation
                 reversal_total = reverse_office_delta + reverse_owner_delta
-                expected_reversal = -total_payment
-                if reversal_total == expected_reversal:
-                    print(f"  ✓ Conservation verified: {reversal_total} = {expected_reversal}")
+                if reversal_total == -total_payment:
+                    print(f"  ✓ Conservation OK: {reversal_total} = {-total_payment}")
                 else:
-                    print(f"  ⚠ Conservation ERROR: {reversal_total} ≠ {expected_reversal}")
+                    print(f"  ⚠ Conservation ERROR: {reversal_total} ≠ {-total_payment}")
 
-                # Apply the reverse delta to restore amount in hand to pre-payment state
+                # Apply the reverse delta
                 AmountInHandService.apply_transaction_delta(
                     finance_id=finance_id,
                     delta_office=reverse_office_delta,
                     delta_owner=reverse_owner_delta,
                     db=db,
-                    source_description=f"Delete loan - reverse payment for schedule {schedule.schedule_id}: P={total_principal}, I={total_interest}, Pen={total_penalty} (O:{office_amount},W:{owner_amount})"
+                    source_description=f"Delete loan - reverse payment schedule {schedule.schedule_id}"
                 )
+
+                # Track cumulative changes
+                cumulative_office_delta += reverse_office_delta
+                cumulative_owner_delta += reverse_owner_delta
+                print(f"  Cumulative: Office={cumulative_office_delta}, Owner={cumulative_owner_delta}")
 
                 # Delete the ledger rows for this schedule
                 for row in schedule_ledger_rows:
@@ -1190,6 +1215,15 @@ async def delete_loan(
             schedule.paid_date = None
             schedule.status = ScheduleStatus.pending
 
+        print(f"\n{'='*60}")
+        print(f"STEP 1 COMPLETE - Paid Dues Reversal")
+        print(f"{'='*60}")
+        print(f"Total paid schedules processed: {len(paid_schedules)}")
+        print(f"Cumulative Office Delta: {cumulative_office_delta}")
+        print(f"Cumulative Owner Delta: {cumulative_owner_delta}")
+        print(f"Cumulative Total Delta: {cumulative_office_delta + cumulative_owner_delta}")
+        print(f"{'='*60}\n")
+
         # Step 2: Delete loan origination effects - HYBRID APPROACH
         loan_row, dc_row = _get_existing_loan_ledger_rows(db, finance_id, loan.loan_id)
 
@@ -1197,18 +1231,36 @@ async def delete_loan(
             loan_amount = int(loan_row.amount or 0)
             loan_date = loan_row.txn_date or loan.balloon_date or date.today()
 
-            # Get the actual office/owner splits for LOAN from ledger
-            loan_office_amount = int(loan_row.office_amount or 0)
-            loan_owner_amount = int(loan_row.owner_amount or 0)
+            # Get loan office/owner splits based on COLLECTOR field (not office_amount/owner_amount which may be NULL)
+            # During creation: collector determines where money goes
+            # During deletion: use same collector logic to reverse
+            loan_collector = loan_row.collector
+            if loan_collector == Collector.office:
+                loan_office_amount = loan_amount
+                loan_owner_amount = 0
+            elif loan_collector == Collector.owner:
+                loan_office_amount = 0
+                loan_owner_amount = loan_amount
+            else:  # "both" or NULL - use explicit amounts
+                loan_office_amount = int(loan_row.office_amount or 0)
+                loan_owner_amount = int(loan_row.owner_amount or 0)
 
-            # Get the actual office/owner splits for DC from ledger
+            # Get DC office/owner splits based on COLLECTOR field
             dc_amount = 0
             dc_office_amount = 0
             dc_owner_amount = 0
             if dc_row:
                 dc_amount = int(dc_row.amount or 0)
-                dc_office_amount = int(dc_row.office_amount or 0)
-                dc_owner_amount = int(dc_row.owner_amount or 0)
+                dc_collector = dc_row.collector
+                if dc_collector == Collector.office:
+                    dc_office_amount = dc_amount
+                    dc_owner_amount = 0
+                elif dc_collector == Collector.owner:
+                    dc_office_amount = 0
+                    dc_owner_amount = dc_amount
+                else:  # "both" or NULL - use explicit amounts
+                    dc_office_amount = int(dc_row.office_amount or 0)
+                    dc_owner_amount = int(dc_row.owner_amount or 0)
 
             # PRESERVE: Reverse rollup business logic (loans, dc, profit) to maintain business metrics
             rollup = _ensure_rollup(db, finance_id, loan_date, carry_forward=(loan_date == date.today()))
@@ -1221,12 +1273,12 @@ async def delete_loan(
 
             print(f"Rollup reversals for loan deletion: loans={-loan_amount}, dc={-dc_amount}, profit={-dc_amount}, new_cust={-1}")
 
-            # CHANGED: Handle amount_in_hand reversal using AmountInHandService (not rollup)
-            # Reverse loan impact: restore money that went out
+            # Handle amount_in_hand reversal using collector-based splits
+            # Reverse loan impact: restore money that went out (ADD back)
             loan_reverse_office = +loan_office_amount  # restore loan money to office
             loan_reverse_owner = +loan_owner_amount    # restore loan money to owner
 
-            # Reverse DC impact: remove money that came in
+            # Reverse DC impact: remove money that came in (SUBTRACT)
             dc_reverse_office = -dc_office_amount      # remove DC money from office
             dc_reverse_owner = -dc_owner_amount        # remove DC money from owner
 
@@ -1234,10 +1286,10 @@ async def delete_loan(
             total_reverse_office = loan_reverse_office + dc_reverse_office
             total_reverse_owner = loan_reverse_owner + dc_reverse_owner
 
-            print(f"Reversing loan origination (CORRECTED):")
-            print(f"  Loan: {loan_amount} (office={loan_office_amount}, owner={loan_owner_amount})")
-            print(f"  DC: {dc_amount} (office={dc_office_amount}, owner={dc_owner_amount})")
-            print(f"  Loan reversal: office={loan_reverse_office}, owner={loan_reverse_owner}")
+            print(f"Reversing loan origination (COLLECTOR-BASED):")
+            print(f"  Loan: {loan_amount} (collector={loan_collector}, office={loan_office_amount}, owner={loan_owner_amount})")
+            print(f"  DC: {dc_amount} (collector={dc_row.collector if dc_row else 'N/A'}, office={dc_office_amount}, owner={dc_owner_amount})")
+            print(f"  Loan reversal: office=+{loan_reverse_office}, owner=+{loan_reverse_owner}")
             print(f"  DC reversal: office={dc_reverse_office}, owner={dc_reverse_owner}")
             print(f"  Total reversal: office={total_reverse_office}, owner={total_reverse_owner}")
 
@@ -1247,8 +1299,25 @@ async def delete_loan(
                 delta_office=total_reverse_office,
                 delta_owner=total_reverse_owner,
                 db=db,
-                source_description=f"Delete loan - reverse origination (CORRECTED): Loan={loan_amount}(O:{loan_office_amount},W:{loan_owner_amount}), DC={dc_amount}(O:{dc_office_amount},W:{dc_owner_amount}), HP={loan.customer.hp_id}"
+                source_description=f"Delete loan - reverse origination (CORRECTED): Loan={loan_amount}(O:{loan_office_amount},W:{loan_owner_amount}), DC={dc_amount}(O:{dc_office_amount},W:{dc_owner_amount}), HP={hp_id}"
             )
+
+            # Track cumulative changes
+            cumulative_office_delta += total_reverse_office
+            cumulative_owner_delta += total_reverse_owner
+
+            print(f"\n{'='*60}")
+            print(f"STEP 2 COMPLETE - Loan Origination Reversal")
+            print(f"{'='*60}")
+            print(f"Cumulative Office Delta: {cumulative_office_delta}")
+            print(f"Cumulative Owner Delta: {cumulative_owner_delta}")
+            print(f"Cumulative Total Delta: {cumulative_office_delta + cumulative_owner_delta}")
+            print(f"{'='*60}")
+            print(f"EXPECTED FINAL Amount In Hand:")
+            print(f"  Office: {initial_office} + {cumulative_office_delta} = {initial_office + cumulative_office_delta}")
+            print(f"  Owner: {initial_owner} + {cumulative_owner_delta} = {initial_owner + cumulative_owner_delta}")
+            print(f"  Total: {initial_total} + {cumulative_office_delta + cumulative_owner_delta} = {initial_total + cumulative_office_delta + cumulative_owner_delta}")
+            print(f"{'='*60}\n")
 
             # Delete loan ledger rows
             db.delete(loan_row)
@@ -1270,60 +1339,67 @@ async def delete_loan(
                 DueReminder.hp_id == loan.customer.hp_id
             ).delete()
 
-        # Step 4: Check if customer has other loans
-        other_loans = (
-            db.query(Loan)
-            .filter(
-                Loan.customer_id == customer_id,
-                Loan.loan_id != payload.loan_id
-            )
-            .count()
-        )
-
-        print(f"DEBUG: Customer {customer_id} has {other_loans} other loans")
-
-        # Step 5: Delete the loan itself
+        # Step 4: Delete the loan itself
         db.delete(loan)
 
-        # Step 6: Check if customer has ANY other ledger entries (expenses, investments, deposits, etc.)
-        # Note: Schedule ledger entries (principal, interest, penalty) were already deleted in Step 1
-        # Note: Loan origination ledger entries (loan, dc) were already deleted in Step 2
-        other_ledger_entries = (
-            db.query(LedgerTxn)
-            .filter(
-                LedgerTxn.finance_id == finance_id,
-                LedgerTxn.customer_id == customer_id
-            )
-            .count()
-        )
+        # Step 5: Delete customer and all related records (1 loan = 1 customer, always delete together)
+        customer_hp_id = loan.customer.hp_id
+        print(f"DEBUG: Deleting customer {customer_id} (HP ID: {customer_hp_id})")
 
-        print(f"DEBUG: Customer {customer_id} has {other_ledger_entries} remaining ledger entries")
+        # Set customer_id to NULL for any remaining ledger entries (expenses, investments, deposits, etc.)
+        # DO NOT delete them - that would corrupt amount in hand calculations
+        orphaned_ledger = db.query(LedgerTxn).filter(
+            LedgerTxn.finance_id == finance_id,
+            LedgerTxn.customer_id == customer_id
+        ).update({LedgerTxn.customer_id: None})
+        if orphaned_ledger:
+            print(f"DEBUG: Orphaned {orphaned_ledger} remaining ledger entries (set customer_id=NULL)")
 
-        # Step 7: If customer has no other loans AND no other ledger entries, delete customer to free up HP ID
-        if other_loans == 0 and other_ledger_entries == 0:
-            customer_hp_id = loan.customer.hp_id
-            print(f"DEBUG: Deleting customer {customer_id} (HP ID: {customer_hp_id}) - no other loans or ledger entries")
+        # Delete any closed_loan records for this customer
+        deleted_closed = db.query(ClosedLoan).filter(ClosedLoan.customer_id == customer_id).delete()
+        if deleted_closed:
+            print(f"DEBUG: Deleted {deleted_closed} closed_loan records")
 
-            # Delete customer phones
-            deleted_phones = db.query(CustomerPhone).filter(CustomerPhone.customer_id == customer_id).delete()
-            print(f"DEBUG: Deleted {deleted_phones} phone records")
+        # Delete customer phones
+        deleted_phones = db.query(CustomerPhone).filter(CustomerPhone.customer_id == customer_id).delete()
+        print(f"DEBUG: Deleted {deleted_phones} phone records")
 
-            # Delete customer vehicles
-            deleted_vehicles = db.query(Vehicle).filter(Vehicle.customer_id == customer_id).delete()
-            print(f"DEBUG: Deleted {deleted_vehicles} vehicle records")
+        # Delete customer vehicles
+        deleted_vehicles = db.query(Vehicle).filter(Vehicle.customer_id == customer_id).delete()
+        print(f"DEBUG: Deleted {deleted_vehicles} vehicle records")
 
-            # Delete the customer record itself (must be done after loan is deleted)
-            customer_record = loan.customer
-            db.delete(customer_record)
-            print(f"DEBUG: Deleted customer record - HP ID '{customer_hp_id}' is now available for reuse")
-        else:
-            if other_loans > 0:
-                print(f"DEBUG: Keeping customer {customer_id} - has {other_loans} other loans")
-            if other_ledger_entries > 0:
-                print(f"DEBUG: Keeping customer {customer_id} - has {other_ledger_entries} other ledger entries (expenses, investments, etc.)")
+        # Delete the customer record itself
+        customer_record = loan.customer
+        db.delete(customer_record)
+        print(f"DEBUG: Deleted customer record - HP ID '{customer_hp_id}' is now available for reuse")
 
         # Commit all changes
         db.commit()
+
+        # FINAL DEBUG: Verify actual amount in hand after commit (from FinanceAggregate)
+        final_agg = db.query(FinanceAggregate).filter(FinanceAggregate.finance_id == finance_id).first()
+        final_office = int(final_agg.office_total) if final_agg else 0
+        final_owner = int(final_agg.owner_total) if final_agg else 0
+        final_total = int(final_agg.amount_in_hand) if final_agg else 0
+
+        expected_office = initial_office + cumulative_office_delta
+        expected_owner = initial_owner + cumulative_owner_delta
+        expected_total = expected_office + expected_owner
+
+        print(f"\n{'='*60}")
+        print(f"FINAL VERIFICATION AFTER COMMIT")
+        print(f"{'='*60}")
+        print(f"INITIAL:  Office={initial_office}, Owner={initial_owner}, Total={initial_total}")
+        print(f"DELTAS:   Office={cumulative_office_delta}, Owner={cumulative_owner_delta}, Total={cumulative_office_delta + cumulative_owner_delta}")
+        print(f"EXPECTED: Office={expected_office}, Owner={expected_owner}, Total={expected_total}")
+        print(f"ACTUAL:   Office={final_office}, Owner={final_owner}, Total={final_total}")
+        if final_office == expected_office and final_owner == expected_owner:
+            print(f"✓ MATCH - Amount in hand is correct!")
+        else:
+            print(f"⚠ MISMATCH!")
+            print(f"  Office diff: {final_office - expected_office}")
+            print(f"  Owner diff: {final_owner - expected_owner}")
+        print(f"{'='*60}\n")
 
         # Start background recompute for all months
         background_tasks.add_task(full_recompute_all_months, finance_id)

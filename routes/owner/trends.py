@@ -7,11 +7,11 @@ from typing import Dict, List, Optional, Tuple, Union, Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import select, func, desc, or_
+from sqlalchemy import select, func, desc, or_, case
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import LedgerTxn as LT, RollupDaily as RD, Customer, Loan, ConsultingVehicle, ClosedLoan, Finance
+from models import LedgerTxn as LT, RollupDaily as RD, Customer, Loan, ConsultingVehicle, ClosedLoan, Finance, Direction
 
 router = APIRouter(prefix="/trends", tags=["Trends"])
 logger = logging.getLogger("routes.owner.trends")
@@ -126,44 +126,54 @@ def dues_source_filter():
     return or_(*[LT.source.ilike(f"%{k}%") for k in DUES_KEYS])
 
 def bucket_range(bucket: str, gran: str) -> Tuple[date, date]:
+    """
+    Parse bucket string and return date range.
+    Detects format automatically to handle granularity switches gracefully.
+    """
     # Replace smart quotes with regular apostrophes for proper parsing
     original_bucket = bucket
     bucket = bucket.replace("'", "'").replace(""", "'").replace(""", "'")
-    
-    if gran == "day":
-        # Handle readable format like "9th Jul '25"
+
+    # 1. Try week format "W49-Dec'25" first (regardless of gran)
+    if bucket.startswith("W") and "-" in bucket:
         try:
-            # Remove ordinal suffix and parse
-            # Remove ordinal suffixes (st, nd, rd, th)
-            cleaned = re.sub(r'(\d+)(st|nd|rd|th)', r'\1', bucket)
-            # Parse format like "9 Jul '25"
-            d = datetime.strptime(cleaned, "%d %b '%y").date()
-            return d, d
-        except ValueError:
-            # Fallback to ISO format
-            d = datetime.strptime(bucket, "%Y-%m-%d").date()
-            return d, d
-    if gran == "week":
-        # Parse format like "W3-Jan'25"
-        if bucket.startswith("W"):
             w_part, m_part = bucket.split("-", 1)
             week_num = int(w_part[1:])
             year = 2000 + int(m_part[-2:])  # Get year from '25
-            # Use YEARWEEK calculation to get actual date range
             jan_1 = date(year, 1, 1)
             jan_1_weekday = jan_1.weekday()
-            # ISO week standard calculation
-            if jan_1_weekday <= 3:  # Monday to Thursday
+            if jan_1_weekday <= 3:
                 first_monday = jan_1 - timedelta(days=jan_1_weekday)
-            else:  # Friday to Sunday
+            else:
                 first_monday = jan_1 + timedelta(days=(7 - jan_1_weekday))
-            # Calculate the Monday of the target week
             target_monday = first_monday + timedelta(weeks=week_num - 1)
             return target_monday, target_monday + timedelta(days=6)
-        # Fallback for other formats
-        year, week = map(int, bucket.split("-W"))
-        mon = datetime.strptime(f"{year} {week} 1", "%G %V %u").date()
-        return mon, mon + timedelta(days=6)
+        except (ValueError, IndexError):
+            pass
+
+    # 2. Try year-W format "2025-W50"
+    if "-W" in bucket:
+        try:
+            year, week = map(int, bucket.split("-W"))
+            mon = datetime.strptime(f"{year} {week} 1", "%G %V %u").date()
+            return mon, mon + timedelta(days=6)
+        except ValueError:
+            pass
+
+    # 3. Try day format "9th Jul '25"
+    try:
+        cleaned = re.sub(r'(\d+)(st|nd|rd|th)', r'\1', bucket)
+        d = datetime.strptime(cleaned, "%d %b '%y").date()
+        return d, d
+    except ValueError:
+        pass
+
+    # 4. Try ISO date format "2025-01-15"
+    try:
+        d = datetime.strptime(bucket, "%Y-%m-%d").date()
+        return d, d
+    except ValueError:
+        pass
     
     # Handle month parsing with robust error handling
     try:
@@ -306,10 +316,17 @@ def build_bars_profit_from_ledger(
     elif gran == "day":
         pass  # No date restriction - we'll limit after grouping
 
+    # Use CASE to handle direction: IN = positive, OUT = negative
+    interest_amount_case = case(
+        (LT.direction == Direction.IN, LT.amount),
+        (LT.direction == Direction.OUT, -LT.amount),
+        else_=LT.amount
+    )
+
     if gran == "day":
-        # Get interest by day
+        # Get interest by day (considering direction for deposit interest paid/received)
         interest_rows = db.execute(
-            select(LT.txn_date, func.coalesce(func.sum(LT.amount), 0))
+            select(LT.txn_date, func.coalesce(func.sum(interest_amount_case), 0))
             .where(*where, LT.source.ilike("%interest%"))
             .group_by(LT.txn_date)
             .order_by(LT.txn_date.desc())
@@ -360,9 +377,9 @@ def build_bars_profit_from_ledger(
         return filter_zero_bars(bars)
 
     if gran == "week":
-        # Get interest by week
+        # Get interest by week (considering direction for deposit interest paid/received)
         interest_rows = db.execute(
-            select(LT.week_year, func.coalesce(func.sum(LT.amount), 0))
+            select(LT.week_year, func.coalesce(func.sum(interest_amount_case), 0))
             .where(*where, LT.source.ilike("%interest%"))
             .group_by(LT.week_year)
             .order_by(LT.week_year)
@@ -415,9 +432,9 @@ def build_bars_profit_from_ledger(
                     bars.append(Bar(bucket=label, value=float(profit)))
         return filter_zero_bars(bars)
 
-    # Month bars
+    # Month bars (considering direction for deposit interest paid/received)
     interest_rows = db.execute(
-        select(func.DATE_FORMAT(LT.txn_date, "%Y-%m"), func.coalesce(func.sum(LT.amount), 0))
+        select(func.DATE_FORMAT(LT.txn_date, "%Y-%m"), func.coalesce(func.sum(interest_amount_case), 0))
         .where(*where, LT.source.ilike("%interest%"))
         .group_by(func.DATE_FORMAT(LT.txn_date, "%Y-%m"))
         .order_by(func.DATE_FORMAT(LT.txn_date, "%Y-%m"))
@@ -1287,9 +1304,14 @@ async def trends_summary(
     # Calculate card totals from ledger_txn (single source of truth)
     base_where = [LT.finance_id == finance_id, LT.txn_date.between(range_start, range_end)]
 
-    # Interest
+    # Interest - consider direction (IN = positive, OUT = negative for deposit interest paid)
+    interest_amount_case = case(
+        (LT.direction == Direction.IN, LT.amount),
+        (LT.direction == Direction.OUT, -LT.amount),
+        else_=LT.amount
+    )
     interest_sum = db.execute(
-        select(func.coalesce(func.sum(LT.amount), 0))
+        select(func.coalesce(func.sum(interest_amount_case), 0))
         .where(*base_where, LT.source.ilike("%interest%"))
     ).scalar() or 0
 

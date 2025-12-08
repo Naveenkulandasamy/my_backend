@@ -6,7 +6,7 @@ Handles real-time balance calculation with O(1) performance for any transaction 
 from datetime import datetime, date
 from typing import Tuple, Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import func, case
+from sqlalchemy import func, case, and_, select, literal
 from models import FinanceAggregate, LedgerTxn, Direction, Collector
 from database import get_db
 
@@ -68,6 +68,46 @@ class AmountInHandService:
         print(f"Applied delta for finance_id {finance_id}: office={delta_office}, owner={delta_owner}, total={delta_total} ({source_description})")
 
     @staticmethod
+    def _calculate_from_ledger(finance_id: int, db: Session) -> Tuple[int, int, int]:
+        """
+        Calculate amount in hand directly from ledger_txn table.
+        Same logic as calculate_amount_in_hand_from_ledger in ledger.py.
+        This ensures manual adjustment delta is based on what user sees in frontend.
+        """
+        # Manual adjustments: use signed values directly (no direction transformation)
+        office_case = case(
+            (LedgerTxn.source == "manual_adjustment", func.coalesce(LedgerTxn.office_amount, 0)),
+            (and_(LedgerTxn.direction == Direction.IN, LedgerTxn.collector == Collector.office), LedgerTxn.amount),
+            (and_(LedgerTxn.direction == Direction.OUT, LedgerTxn.collector == Collector.office), -LedgerTxn.amount),
+            (and_(LedgerTxn.direction == Direction.IN, LedgerTxn.collector == Collector.both), LedgerTxn.office_amount),
+            (and_(LedgerTxn.direction == Direction.OUT, LedgerTxn.collector == Collector.both), -LedgerTxn.office_amount),
+            else_=literal(0)
+        )
+
+        owner_case = case(
+            (LedgerTxn.source == "manual_adjustment", func.coalesce(LedgerTxn.owner_amount, 0)),
+            (and_(LedgerTxn.direction == Direction.IN, LedgerTxn.collector == Collector.owner), LedgerTxn.amount),
+            (and_(LedgerTxn.direction == Direction.OUT, LedgerTxn.collector == Collector.owner), -LedgerTxn.amount),
+            (and_(LedgerTxn.direction == Direction.IN, LedgerTxn.collector == Collector.both), LedgerTxn.owner_amount),
+            (and_(LedgerTxn.direction == Direction.OUT, LedgerTxn.collector == Collector.both), -LedgerTxn.owner_amount),
+            else_=literal(0)
+        )
+
+        result = db.execute(
+            select(
+                func.coalesce(func.sum(office_case), 0).label('office_total'),
+                func.coalesce(func.sum(owner_case), 0).label('owner_total'),
+            )
+            .where(LedgerTxn.finance_id == finance_id)
+        ).first()
+
+        office_total = int(result.office_total or 0) if result else 0
+        owner_total = int(result.owner_total or 0) if result else 0
+        amount_in_hand = office_total + owner_total
+
+        return (amount_in_hand, office_total, owner_total)
+
+    @staticmethod
     def set_manual_balance(
         finance_id: int,
         new_amount: int,
@@ -82,8 +122,9 @@ class AmountInHandService:
         if new_office + new_owner != new_amount:
             raise ValueError("office_amount + owner_amount must equal total amount")
 
-        # Get current balance
-        current_amount, current_office, current_owner = AmountInHandService.get_current_balance(finance_id, db)
+        # Get current balance by CALCULATING FROM LEDGER (same as frontend displays)
+        # This ensures the delta is calculated based on what the user actually sees
+        current_amount, current_office, current_owner = AmountInHandService._calculate_from_ledger(finance_id, db)
 
         # Calculate deltas
         delta_amount = new_amount - current_amount
@@ -99,6 +140,8 @@ class AmountInHandService:
 
         txn_group = int(datetime.now().strftime("%Y%m%d%H%M%S"))
 
+        # For manual adjustments, store SIGNED delta values directly
+        # This handles cases where office and owner deltas have opposite signs
         manual_entry = LedgerTxn(
             finance_id=finance_id,
             txn_group=txn_group,
@@ -113,8 +156,8 @@ class AmountInHandService:
             note=f"Manual balance adjustment: {reason}",
             collector=None,  # No collector for manual adjustments - uses explicit amounts
             pay_mode=None,
-            office_amount=abs(delta_office) if delta_office != 0 else 0,
-            owner_amount=abs(delta_owner) if delta_owner != 0 else 0,
+            office_amount=delta_office,  # Store signed delta (can be negative)
+            owner_amount=delta_owner,    # Store signed delta (can be negative)
         )
 
         db.add(manual_entry)
@@ -183,8 +226,14 @@ class AmountInHandService:
                 office_portion = 0
                 owner_portion = signed_amount
 
+            elif entry.source == "manual_adjustment":
+                # Manual adjustments store SIGNED deltas directly in office_amount/owner_amount
+                # No direction transformation needed - just use the values as-is
+                office_portion = int(entry.office_amount or 0)
+                owner_portion = int(entry.owner_amount or 0)
+
             else:
-                # Both collector or NULL (manual adjustments): use explicit amounts
+                # Both collector or other sources: use explicit amounts with direction
                 office_amount = int(entry.office_amount or 0)
                 owner_amount = int(entry.owner_amount or 0)
 

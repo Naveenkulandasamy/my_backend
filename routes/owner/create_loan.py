@@ -1083,22 +1083,29 @@ async def search_all_clients(
     """
     try:
         # Simple direct query and return the data without complex processing
+        # Search by name or HP ID
+        search_term = q.strip()
+        search_filter = or_(
+            Customer.full_name.ilike(f"%{search_term}%"),
+            Customer.hp_id.ilike(f"%{search_term}%")
+        )
+
         cust_rows = (
             db.query(Customer)
             .filter(
                 Customer.finance_id == finance_id,
-                Customer.full_name.ilike(f"%{q.strip()}%")
+                search_filter
             )
             .offset(offset)
             .limit(limit)
             .all()
         )
-        
+
         total_count = (
             db.query(Customer)
             .filter(
                 Customer.finance_id == finance_id,
-                Customer.full_name.ilike(f"%{q.strip()}%")
+                search_filter
             )
             .count()
         )

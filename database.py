@@ -4,7 +4,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
 
-ENVIRONMENT = "local"
+ENVIRONMENT = "production"
 
 if ENVIRONMENT == "production":
     DATABASE_URL = "mysql+pymysql://admin:StrongAdmin123!@finverify-db.c1cqgesqqb8k.ap-south-2.rds.amazonaws.com:3306/finverifydb"

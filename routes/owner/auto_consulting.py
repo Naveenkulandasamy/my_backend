@@ -142,7 +142,7 @@ def _presigned_list_for_doc_ids(db: Session, ids: list[int]) -> list[str]:
 
 
 class DocumentIn(BaseModel):
-    doc_type: str = Field(..., description="RC|NOC|Insurance|PUC|Other")
+    doc_type: str = Field(..., description="RC|NOC|Insurance|PUC|TO|Key|Other")
     other_name: Optional[str] = None
     status: str = Field("not_received", description="received|not_received|pending")
     received_date: Optional[date] = None
@@ -555,6 +555,8 @@ async def list_vehicles(
     pending_rc: Optional[bool] = Query(None, description="filter vehicles with pending RC"),
     pending_insurance: Optional[bool] = Query(None, description="filter vehicles with pending Insurance"),
     pending_noc: Optional[bool] = Query(None, description="filter vehicles with pending NOC"),
+    pending_to: Optional[bool] = Query(None, description="filter vehicles with pending TO"),
+    pending_key: Optional[bool] = Query(None, description="filter vehicles with pending Key"),
 ):
     conditions = [ConsultingVehicle.finance_id == finance_id]
 
@@ -589,7 +591,7 @@ async def list_vehicles(
         conditions.append(ConsultingVehicle.status == status)
 
     # Document pending filters - filter vehicles where document is NOT received
-    # Documents are stored in vehicle_documents table with doc_type (RC, NOC, Insurance) and status
+    # Documents are stored in vehicle_documents table with doc_type (RC, NOC, Insurance, TO, Key) and status
     if pending_rc:
         # Vehicle has no RC document OR RC document with status != 'received'
         rc_subq = select(VehicleDocument.vehicle_id).where(
@@ -617,6 +619,24 @@ async def list_vehicles(
             )
         )
         conditions.append(~ConsultingVehicle.id.in_(noc_subq))
+    if pending_to:
+        # Vehicle has no TO document OR TO document with status != 'received'
+        to_subq = select(VehicleDocument.vehicle_id).where(
+            and_(
+                VehicleDocument.doc_type == "TO",
+                VehicleDocument.status == "received"
+            )
+        )
+        conditions.append(~ConsultingVehicle.id.in_(to_subq))
+    if pending_key:
+        # Vehicle has no Key document OR Key document with status != 'received'
+        key_subq = select(VehicleDocument.vehicle_id).where(
+            and_(
+                VehicleDocument.doc_type == "Key",
+                VehicleDocument.status == "received"
+            )
+        )
+        conditions.append(~ConsultingVehicle.id.in_(key_subq))
 
     # Handle sorting
     if sort == "bought_date":

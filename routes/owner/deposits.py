@@ -563,11 +563,12 @@ def delete_deposit(deposit_id: int, finance_id: int = Query(...), db: Session = 
         ).delete(synchronize_session=False)
 
         # Delete interest ledger rows (ref_id points to interest.id)
+        # Handle both "deposit interest" (for 'get' deposits) and "deposit interest received" (for 'give' deposits)
         for interest in interests:
             db.query(LedgerTxn).filter(
                 LedgerTxn.finance_id == finance_id,
                 LedgerTxn.ref_id == interest.id,
-                LedgerTxn.source == "deposit interest",
+                or_(LedgerTxn.source == "deposit interest", LedgerTxn.source == "deposit interest received"),
             ).delete(synchronize_session=False)
 
         # Delete interests and deposit

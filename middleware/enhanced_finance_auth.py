@@ -391,37 +391,32 @@ async def enhanced_finance_auth_middleware(request: Request, call_next):
 
     try:
         # Try direct finance_id first
-        logger.info(f"[DEBUG-MIDDLEWARE] Attempting to extract direct finance_id...")
+       
         finance_id = await extract_direct_finance_id(request)
         if finance_id:
             id_source = "direct:finance_id"
-            logger.info(f"[DEBUG-MIDDLEWARE] ✅ Extracted finance_id={finance_id} via {id_source}")
+            
         else:
-            # Try to derive from other IDs
-            logger.info(f"[DEBUG-MIDDLEWARE] No direct finance_id, trying indirect extraction...")
+
             finance_id, id_source = await extract_indirect_finance_id(request)
 
             if not finance_id:
-                logger.info(f"[DEBUG-MIDDLEWARE] No finance_id found, skipping validation")
                 return await call_next(request)
             else:
                 logger.info(f"[DEBUG-MIDDLEWARE] ✅ Extracted finance_id={finance_id} via {id_source}")
 
     except HTTPException as e:
-        logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Failed to extract finance_id: {e.detail}")
         return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
 
     # Validate authorization
     auth_header = request.headers.get("Authorization")
     if not auth_header:
-        logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Missing Authorization header")
         return JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
 
     try:
         # Extract token
         parts = auth_header.split()
         if len(parts) != 2 or parts[0].lower() != "bearer":
-            logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Invalid authorization header format")
             return JSONResponse(status_code=401, content={"detail": "Invalid authorization header format"})
 
         token = parts[1]
@@ -432,27 +427,22 @@ async def enhanced_finance_auth_middleware(request: Request, call_next):
             phone_no = payload.get("sub")
 
             if not phone_no:
-                logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Invalid token payload")
                 raise HTTPException(status_code=401, detail="Invalid token payload")
 
 
         except jwt.ExpiredSignatureError:
-            logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Token expired")
             return JSONResponse(status_code=401, content={"detail": "Token expired"})
         except JWTError as e:
-            logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Invalid token: {e}")
             return JSONResponse(status_code=401, content={"detail": "Invalid token"})
 
-        # Validate access
+ 
         await validate_finance_access(finance_id, token, phone_no, id_source)
 
 
         return await call_next(request)
 
     except HTTPException as e:
-        logger.error(f"[ENHANCED-MIDDLEWARE] ❌ Authorization failed: {e.detail}")
        
         return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
     except Exception as e:
-        logger.exception(f"[ENHANCED-MIDDLEWARE] ❌ Unexpected error: {e}")
         return JSONResponse(status_code=500, content={"detail": "Internal authorization error"})
